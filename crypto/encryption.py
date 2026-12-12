@@ -40,9 +40,10 @@ def encrypt(
 ) -> EncryptedMessage:
     """Mengenkripsi plaintext dengan AES-256-GCM dan nonce acak 12 byte.
 
-    Setiap pemanggilan menghasilkan nonce baru. Nonce tidak boleh digunakan
-    ulang dengan key yang sama. ``associated_data`` ikut diautentikasi tetapi
-    tidak dienkripsi.
+    Setiap pemanggilan mengambil nonce dari CSPRNG. Ini cocok untuk volume
+    kecil simulasi, bukan jaminan matematis tidak ada tabrakan. Jangan memakai
+    ulang paket nonce/ciphertext untuk enkripsi baru dengan key yang sama.
+    ``associated_data`` ikut diautentikasi tetapi tidak dienkripsi.
     """
     _validate_key(key)
     _validate_associated_data(associated_data)
@@ -70,25 +71,36 @@ def decrypt(
     """Mendekripsi dan memverifikasi pesan AES-256-GCM.
 
     ``cryptography.exceptions.InvalidTag`` dilempar jika ciphertext, tag,
-    nonce, key, atau associated data tidak cocok. Pemanggil harus menangkap
-    exception tersebut dan menampilkan penolakan yang aman.
+    nonce, key, atau associated data tidak cocok. Format paket yang salah
+    ditolak dengan ``TypeError``/``ValueError`` sebelum masuk AES-GCM.
+    Pemanggil harus menangkap error tersebut dan menampilkan penolakan aman;
+    tidak ada plaintext yang dikembalikan ketika autentikasi gagal.
     """
     _validate_key(key)
     _validate_associated_data(associated_data)
     if not isinstance(message, EncryptedMessage):
         raise TypeError("message harus berupa EncryptedMessage")
-    if len(message.nonce) != NONCE_LENGTH:
+    for field in ("nonce", "ciphertext", "tag"):
+        if not isinstance(getattr(message, field), (bytes, bytearray)):
+            raise TypeError(f"{field} harus berupa bytes")
+
+    # Salinan bytes memberi perilaku yang konsisten untuk buffer bytearray,
+    # termasuk pada versi cryptography berbeda yang dipakai anggota tim.
+    nonce = bytes(message.nonce)
+    ciphertext = bytes(message.ciphertext)
+    tag = bytes(message.tag)
+    if len(nonce) != NONCE_LENGTH:
         raise ValueError(
-            f"nonce AES-GCM harus {NONCE_LENGTH} byte, diterima {len(message.nonce)} byte"
+            f"nonce AES-GCM harus {NONCE_LENGTH} byte, diterima {len(nonce)} byte"
         )
-    if len(message.tag) != TAG_LENGTH:
+    if len(tag) != TAG_LENGTH:
         raise ValueError(
-            f"tag AES-GCM harus {TAG_LENGTH} byte, diterima {len(message.tag)} byte"
+            f"tag AES-GCM harus {TAG_LENGTH} byte, diterima {len(tag)} byte"
         )
 
-    combined = message.ciphertext + message.tag
+    combined = ciphertext + tag
     return AESGCM(bytes(key)).decrypt(
-        message.nonce,
+        nonce,
         combined,
         bytes(associated_data) if associated_data is not None else None,
     )

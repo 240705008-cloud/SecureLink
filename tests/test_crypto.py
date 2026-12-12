@@ -173,7 +173,9 @@ def test_aes_gcm_enkripsi_dekripsi_normal() -> None:
     assert decrypt(key, message, associated_data) == plaintext
 
 
-def test_aes_gcm_nonce_selalu_unik() -> None:
+def test_aes_gcm_nonce_tidak_berulang_pada_sampel() -> None:
+    # Uji sampel bukan bukti mutlak: nonce acak 96 bit punya risiko tabrakan
+    # sangat kecil, namun tidak nol. Simulasi tidak ditujukan untuk volume besar.
     key = bytes(range(32))
     nonces = {encrypt(key, b"plaintext-sama").nonce for _ in range(200)}
 
@@ -323,3 +325,162 @@ def test_mitm_public_key_menghasilkan_shared_secret_berbeda() -> None:
     secret_bob_alice = derive_shared_secret(bob_private, alice_public)
     assert secret_bob_alice == secret_alice_bob
     assert secret_bob_alice != secret_alice_mallory
+
+
+# ---------------------------------------------------------------------------
+# Validasi batas input untuk integrasi Alice/Bob
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw", [bytes(32), b"\x01" + bytes(31)])
+def test_ecdh_menolak_public_key_low_order(raw: bytes) -> None:
+    private_key, _ = generate_ephemeral_keypair()
+    peer = deserialize_ecdh_public_key(raw)
+    with pytest.raises(ValueError, match="pertukaran kunci ditolak"):
+        derive_shared_secret(private_key, peer)
+
+
+@pytest.mark.parametrize("deserialize", [deserialize_ecdh_public_key, deserialize_identity_public_key])
+@pytest.mark.parametrize("length", [0, 1, 31, 33, 64])
+def test_public_key_menolak_panjang_tidak_valid(deserialize, length: int) -> None:
+    with pytest.raises(ValueError):
+        deserialize(b"x" * length)
+
+
+@pytest.mark.parametrize("deserialize", [deserialize_ecdh_public_key, deserialize_identity_public_key])
+@pytest.mark.parametrize("value", [None, "not-bytes", 32, [0] * 32])
+def test_public_key_menolak_tipe_tidak_valid(deserialize, value) -> None:
+    with pytest.raises(TypeError):
+        deserialize(value)
+
+
+def test_jenis_public_key_tidak_boleh_tertukar() -> None:
+    ecdh_private, ecdh_public = generate_ephemeral_keypair()
+    identity_private, identity_public = generate_identity_keypair()
+    with pytest.raises(TypeError):
+        serialize_ecdh_public_key(identity_public)
+    with pytest.raises(TypeError):
+        serialize_identity_public_key(ecdh_public)
+    with pytest.raises(TypeError):
+        derive_shared_secret(ecdh_private, identity_public)
+    with pytest.raises(TypeError):
+        derive_shared_secret(identity_private, ecdh_public)
+    with pytest.raises(TypeError):
+        sign_transcript(ecdh_private, b"transcript")
+    with pytest.raises(TypeError):
+        verify_transcript(ecdh_public, b"transcript", bytes(64))
+
+
+def test_signature_rusak_dengan_panjang_benar_ditolak() -> None:
+    private_key, public_key = generate_identity_keypair()
+    signature = sign_transcript(private_key, b"transcript")
+    assert verify_transcript(public_key, b"transcript", _flip_first_byte(signature)) is False
+
+
+def test_input_bytearray_didukung_modul_kriptografi() -> None:
+    alice_private, alice_public = generate_ephemeral_keypair()
+    bob_private, bob_public = generate_ephemeral_keypair()
+    restored_bob = deserialize_ecdh_public_key(bytearray(serialize_ecdh_public_key(bob_public)))
+    secret = derive_shared_secret(alice_private, restored_bob)
+    assert secret == derive_shared_secret(bob_private, alice_public)
+
+    transcript = bytearray(b"transcript")
+    key = derive_session_key(bytearray(secret), transcript, salt=bytearray(b"salt"))
+    identity_private, identity_public = generate_identity_keypair()
+    signature = sign_transcript(identity_private, transcript)
+    restored_identity = deserialize_identity_public_key(
+        bytearray(serialize_identity_public_key(identity_public))
+    )
+    assert verify_transcript(restored_identity, transcript, bytearray(signature)) is True
+
+    packet = encrypt(bytearray(key), bytearray(b"message"), transcript)
+    buffered = EncryptedMessage(
+        nonce=bytearray(packet.nonce),
+        ciphertext=bytearray(packet.ciphertext),
+        tag=bytearray(packet.tag),
+    )
+    assert decrypt(bytearray(key), buffered, transcript) == b"message"
+
+
+@pytest.mark.parametrize("plaintext", [b"", "Halo Bob — pesan Unicode 🔐".encode("utf-8")])
+def test_aes_gcm_pesan_kosong_dan_unicode(plaintext: bytes) -> None:
+    key = bytes(range(32))
+    packet = encrypt(key, plaintext, b"context")
+    assert len(packet.ciphertext) == len(plaintext)
+    assert decrypt(key, packet, b"context") == plaintext
+
+
+@pytest.mark.parametrize("field", ["nonce", "ciphertext", "tag"])
+@pytest.mark.parametrize("value", [None, "raw-text", 12, [0] * 12])
+def test_aes_gcm_menolak_tipe_field_paket_tidak_valid(field, value) -> None:
+    fields = {"nonce": bytes(12), "ciphertext": b"data", "tag": bytes(16)}
+    fields[field] = value
+    packet = EncryptedMessage(**fields)
+    with pytest.raises(TypeError, match=field):
+        decrypt(bytes(32), packet)
+
+
+@pytest.mark.parametrize("field,length", [
+    ("nonce", 0), ("nonce", 11), ("nonce", 13),
+    ("tag", 0), ("tag", 15), ("tag", 17),
+])
+def test_aes_gcm_menolak_panjang_field_paket_tidak_valid(field, length) -> None:
+    fields = {"nonce": bytes(12), "ciphertext": b"data", "tag": bytes(16)}
+    fields[field] = bytes(length)
+    with pytest.raises(ValueError, match=field):
+        decrypt(bytes(32), EncryptedMessage(**fields))
+
+
+@pytest.mark.parametrize("length", [0, 16, 24, 31, 33])
+def test_aes_gcm_hanya_menerima_key_256_bit(length: int) -> None:
+    packet = encrypt(bytes(32), b"data")
+    with pytest.raises(ValueError, match="key AES-256"):
+        encrypt(bytes(length), b"data")
+    with pytest.raises(ValueError, match="key AES-256"):
+        decrypt(bytes(length), packet)
+
+
+def test_aes_gcm_tipe_argumen_salah_ditolak() -> None:
+    packet = encrypt(bytes(32), b"data")
+    for bad_key in [None, "x" * 32, 32]:
+        with pytest.raises(TypeError, match="key"):
+            encrypt(bad_key, b"data")
+        with pytest.raises(TypeError, match="key"):
+            decrypt(bad_key, packet)
+    with pytest.raises(TypeError, match="plaintext"):
+        encrypt(bytes(32), "bukan bytes")
+    with pytest.raises(TypeError, match="message"):
+        decrypt(bytes(32), {"nonce": bytes(12)})
+    for bad_aad in ["context", 123, []]:
+        with pytest.raises(TypeError, match="associated_data"):
+            encrypt(bytes(32), b"data", bad_aad)
+        with pytest.raises(TypeError, match="associated_data"):
+            decrypt(bytes(32), packet, bad_aad)
+
+
+def test_nonce_diambil_dari_csprng_setiap_enkripsi(monkeypatch) -> None:
+    # Buktikan sumber/ukuran random tanpa mengganti sumber entropy dengan
+    # generator buatan. Keunikan tidak dijanjikan oleh test statistik saja.
+    from crypto import encryption
+
+    real_urandom = encryption.os.urandom
+    requested_lengths = []
+
+    def tracked_urandom(length):
+        requested_lengths.append(length)
+        return real_urandom(length)
+
+    monkeypatch.setattr(encryption.os, "urandom", tracked_urandom)
+    for _ in range(4):
+        encrypt(bytes(32), b"data")
+    assert requested_lengths == [12] * 4
+
+
+@pytest.mark.parametrize("field,value", [
+    ("shared_secret", "secret"), ("transcript", "transcript"), ("salt", None),
+])
+def test_hkdf_menolak_tipe_input_salah(field, value) -> None:
+    arguments = {"shared_secret": bytes(range(32)), "transcript": b"transcript", "salt": b"salt"}
+    arguments[field] = value
+    with pytest.raises(TypeError, match=field):
+        derive_session_key(**arguments)

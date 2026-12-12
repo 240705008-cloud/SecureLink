@@ -52,13 +52,20 @@ def derive_shared_secret(
 
     Shared secret yang dihasilkan hanya boleh dipakai sebagai input HKDF dan
     tidak boleh dikembalikan ke frontend atau ditulis ke event log.
+    Public key low-order yang menghasilkan secret nol ditolak dengan
+    ``ValueError``; pemanggil harus membatalkan handshake, bukan lanjut HKDF.
     """
     if not isinstance(private_key, x25519.X25519PrivateKey):
         raise TypeError("private_key harus berupa X25519PrivateKey")
     if not isinstance(peer_public_key, x25519.X25519PublicKey):
         raise TypeError("peer_public_key harus berupa X25519PublicKey")
 
-    secret = private_key.exchange(peer_public_key)
+    try:
+        secret = private_key.exchange(peer_public_key)
+    except ValueError:
+        # Public key 32 byte belum tentu aman dipakai: titik low-order ditolak
+        # oleh backend X25519. Jangan mengganti kegagalan ini dengan secret nol.
+        raise ValueError("Public key ECDH lawan tidak valid; pertukaran kunci ditolak") from None
     if len(secret) != SHARED_SECRET_LENGTH:  # pragma: no cover - pengaman API
         raise ValueError("panjang shared secret ECDH tidak sesuai")
     return secret
