@@ -1,9 +1,8 @@
-"""Logika Bob sebagai server dalam handshake SecureLink."""
+"""Logika Server (Bob) pada simulasi SecureLink."""
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 
 from crypto import (
     EncryptedMessage,
@@ -13,140 +12,124 @@ from crypto import (
     derive_session_key,
     derive_shared_secret,
     deserialize_ecdh_public_key,
+    encrypt,
+    fingerprint,
     generate_ephemeral_keypair,
     generate_identity_keypair,
     serialize_ecdh_public_key,
+    serialize_identity_public_key,
     sign_transcript,
-    verify_transcript,
 )
-
 from .handshake import (
-    ALGORITHM,
+    DEFAULT_ALGORITHMS,
     ClientHello,
-    HandshakeResult,
-    HandshakeStatus,
     ServerHello,
     build_transcript,
 )
 
 
-@dataclass
-class _SecureChannel:
-    session_key: bytes
-    transcript: bytes
-
-
 class Bob:
-    """Server yang menandatangani transcript dan mendekripsi pesan Alice."""
+    """Pihak Server dengan identitas Ed25519 yang memproses handshake dan pesan aman."""
 
     def __init__(
         self,
-        identity_private_key: IdentityPrivateKey | None = None,
-        identity_public_key: IdentityPublicKey | None = None,
-    ):
-        if identity_private_key is None or identity_public_key is None:
-            if identity_private_key is not None or identity_public_key is not None:
-                raise ValueError(
-                    "identity_private_key dan identity_public_key harus diberikan bersama"
-                )
-            identity_private_key, identity_public_key = generate_identity_keypair()
-        elif not isinstance(identity_private_key, IdentityPrivateKey):
-            raise TypeError("identity_private_key harus berupa Ed25519PrivateKey")
-        elif not isinstance(identity_public_key, IdentityPublicKey):
-            raise TypeError("identity_public_key harus berupa Ed25519PublicKey")
+        server_id: str = "Bob",
+        supported_algorithms: tuple[str, ...] = DEFAULT_ALGORITHMS,
+    ) -> None:
+        self.server_id = server_id
+        self.supported_algorithms = supported_algorithms
 
-        self._identity_private_key = identity_private_key
-        self.identity_public_key = identity_public_key
-        self._channel: _SecureChannel | None = None
+        identity_private, identity_public = generate_identity_keypair()
+        self._identity_private_key: IdentityPrivateKey = identity_private
+        self._identity_public_key: IdentityPublicKey = identity_public
+
+        self._session_key: bytes | None = None
+        self.secure_channel_established: bool = False
+        self.last_transcript: bytes | None = None
 
     @property
-    def channel_established(self) -> bool:
-        return self._channel is not None
+    def identity_public_key(self) -> IdentityPublicKey:
+        """Public key identitas Ed25519 Bob (diberikan ke Alice secara tepercaya)."""
+        return self._identity_public_key
 
-    def create_server_hello(self, client_hello: ClientHello) -> ServerHello:
-        """Membuat ServerHello dan menandatangani transcript."""
-        if not isinstance(client_hello, ClientHello):
-            raise TypeError("client_hello harus berupa ClientHello")
-        if client_hello.algorithm != ALGORITHM:
-            raise ValueError("parameter algoritma client tidak didukung")
+    def identity_fingerprint(self) -> str:
+        """Fingerprint SHA-256 public key identitas Bob untuk tampilan log."""
+        return fingerprint(serialize_identity_public_key(self._identity_public_key))
 
-        self._server_private_key, server_public_key = generate_ephemeral_keypair()
-        server_hello_without_signature = ServerHello(
-            random=os.urandom(32),
-            algorithm=ALGORITHM,
-            ecdh_public_key=serialize_ecdh_public_key(server_public_key),
+    def respond_to_client_hello(self, client_hello: ClientHello) -> ServerHello:
+        """Memproses ClientHello, menandatangani transcript, dan membentuk session key."""
+        selected_algorithms = tuple(
+            algo
+            for algo in self.supported_algorithms
+            if algo in client_hello.supported_algorithms
+        )
+        if not selected_algorithms:
+            raise ValueError("Tidak ada parameter algoritma yang cocok antara Alice dan Bob.")
+
+        ecdh_private, ecdh_public = generate_ephemeral_keypair()
+        unsigned_server_hello = ServerHello(
+            server_id=self.server_id,
+            server_random=os.urandom(32),
+            selected_algorithms=selected_algorithms,
+            ecdh_public_key=serialize_ecdh_public_key(ecdh_public),
             signature=b"",
         )
-        transcript = build_transcript(
-            client_hello,
-            server_hello_without_signature,
-        )
+
+        transcript = build_transcript(client_hello, unsigned_server_hello)
         signature = sign_transcript(self._identity_private_key, transcript)
-        return ServerHello(
-            random=server_hello_without_signature.random,
-            algorithm=server_hello_without_signature.algorithm,
-            ecdh_public_key=server_hello_without_signature.ecdh_public_key,
+        signed_server_hello = ServerHello(
+            server_id=unsigned_server_hello.server_id,
+            server_random=unsigned_server_hello.server_random,
+            selected_algorithms=unsigned_server_hello.selected_algorithms,
+            ecdh_public_key=unsigned_server_hello.ecdh_public_key,
             signature=signature,
         )
 
-    def complete_handshake(
+        alice_ecdh_public = deserialize_ecdh_public_key(client_hello.ecdh_public_key)
+        shared_secret = derive_shared_secret(ecdh_private, alice_ecdh_public)
+        self._session_key = derive_session_key(shared_secret, transcript)
+        self.last_transcript = transcript
+        self.secure_channel_established = True
+
+        return signed_server_hello
+
+    def receive_message(
         self,
-        client_hello: ClientHello,
-        server_hello: ServerHello,
-    ) -> HandshakeResult:
-        """Menurunkan session key Bob untuk transcript yang ditandatangani."""
-        self._channel = None
-        if not isinstance(client_hello, ClientHello) or not isinstance(
-            server_hello, ServerHello
-        ):
-            return HandshakeResult(
-                HandshakeStatus.INVALID_MESSAGE,
-                "ClientHello atau ServerHello tidak valid",
-            )
-        if not hasattr(self, "_server_private_key"):
-            return HandshakeResult(
-                HandshakeStatus.INVALID_MESSAGE,
-                "ServerHello tidak dibuat oleh Bob ini",
+        encrypted_message: EncryptedMessage,
+        associated_data: bytes | None = None,
+    ) -> bytes:
+        """Mendekripsi dan memverifikasi pesan AES-256-GCM dari Alice.
+
+        Akan melempar ``cryptography.exceptions.InvalidTag`` jika ciphertext,
+        nonce, tag, atau associated data telah dimodifikasi.
+        """
+        if not self.secure_channel_established or self._session_key is None:
+            raise RuntimeError(
+                "Secure channel di sisi Bob belum terbentuk. Selesaikan handshake dulu."
             )
 
-        transcript = build_transcript(client_hello, server_hello)
-        if not verify_transcript(
-            self.identity_public_key,
-            transcript,
-            server_hello.signature,
-        ):
-            return HandshakeResult(
-                HandshakeStatus.SIGNATURE_INVALID,
-                "tanda tangan transcript Bob tidak valid",
-            )
-        try:
-            alice_public_key = deserialize_ecdh_public_key(
-                client_hello.ecdh_public_key
-            )
-        except (TypeError, ValueError) as error:
-            return HandshakeResult(
-                HandshakeStatus.INVALID_MESSAGE,
-                f"public key ECDH Alice tidak valid: {error}",
-            )
-
-        shared_secret = derive_shared_secret(
-            self._server_private_key,
-            alice_public_key,
-        )
-        session_key = derive_session_key(shared_secret, transcript)
-        self._channel = _SecureChannel(session_key, transcript)
-        return HandshakeResult(
-            HandshakeStatus.SUCCESS,
-            "handshake Bob selesai",
-            session_key,
-        )
-
-    def receive_message(self, message: EncryptedMessage) -> bytes:
-        """Memverifikasi dan mendekripsi pesan dari Alice."""
-        if self._channel is None:
-            raise RuntimeError("secure channel belum terbentuk")
         return decrypt(
-            self._channel.session_key,
-            message,
-            self._channel.transcript,
+            self._session_key,
+            encrypted_message,
+            associated_data=associated_data,
         )
+
+    def send_message(
+        self,
+        plaintext: str | bytes,
+        associated_data: bytes | None = None,
+    ) -> EncryptedMessage:
+        """Mengenkripsi pesan balasan dari Bob ke Alice menggunakan AES-256-GCM."""
+        if not self.secure_channel_established or self._session_key is None:
+            raise RuntimeError(
+                "Secure channel di sisi Bob belum terbentuk. Selesaikan handshake dulu."
+            )
+
+        data = plaintext.encode("utf-8") if isinstance(plaintext, str) else plaintext
+        return encrypt(self._session_key, data, associated_data=associated_data)
+
+    def session_key_fingerprint(self) -> str | None:
+        """Mengembalikan fingerprint SHA-256 dari session key (aman untuk log)."""
+        if self._session_key is None:
+            return None
+        return fingerprint(self._session_key)

@@ -1,84 +1,162 @@
-"""Pengujian skenario handshake normal dan MITM."""
+"""Pengujian skenario handshake normal, serangan MITM, dan manipulasi ciphertext (Anggota 2)."""
 
 from __future__ import annotations
 
 import pytest
 from cryptography.exceptions import InvalidTag
 
-from crypto import EncryptedMessage
-from simulation.alice import Alice
-from simulation.bob import Bob
-from simulation.handshake import HandshakeStatus
-from simulation.mallory import Mallory
+from simulation import (
+    Alice,
+    Bob,
+    Mallory,
+    build_transcript,
+    run_ciphertext_tampering_simulation,
+    run_mitm_simulation,
+    run_normal_handshake,
+)
 
 
-def test_handshake_normal_membentuk_channel_dan_mengirim_pesan() -> None:
+def test_transcript_deterministik_dan_sensitif_terhadap_perubahan() -> None:
     bob = Bob()
-    alice = Alice(bob.identity_public_key)
-
-    client_hello = alice.create_client_hello()
-    server_hello = bob.create_server_hello(client_hello)
-
-    alice_result = alice.process_server_hello(client_hello, server_hello)
-    bob_result = bob.complete_handshake(client_hello, server_hello)
-
-    assert alice_result.success is True
-    assert bob_result.success is True
-    assert alice_result.session_key == bob_result.session_key
-    assert alice.channel_established is True
-    assert bob.channel_established is True
-
-    plaintext = b"Pesan aman dari Alice untuk Bob"
-    message = alice.send_message(plaintext)
-    assert bob.receive_message(message) == plaintext
-
-
-def test_mitm_mengubah_public_key_membatalkan_handshake() -> None:
-    bob = Bob()
-    alice = Alice(bob.identity_public_key)
+    alice = Alice(trusted_bob_public_key=bob.identity_public_key)
     mallory = Mallory()
 
     client_hello = alice.create_client_hello()
-    original_server_hello = bob.create_server_hello(client_hello)
-    tampered_server_hello = mallory.replace_ecdh_public_key(original_server_hello)
+    server_hello = bob.respond_to_client_hello(client_hello)
 
-    result = alice.process_server_hello(client_hello, tampered_server_hello)
+    t1 = build_transcript(client_hello, server_hello)
+    t2 = build_transcript(client_hello, server_hello)
+    assert t1 == t2
 
-    assert result.status is HandshakeStatus.SIGNATURE_INVALID
-    assert result.session_key is None
-    assert alice.channel_established is False
+    tampered_server = mallory.intercept_and_tamper_transcript(server_hello)
+    assert build_transcript(client_hello, tampered_server) != t1
+
+    replaced_key_server = mallory.intercept_and_replace_server_ecdh_key(server_hello)
+    assert build_transcript(client_hello, replaced_key_server) != t1
 
 
-def test_mitm_mengubah_random_membatalkan_handshake() -> None:
+def test_handshake_normal_berhasil_dan_session_key_identik() -> None:
     bob = Bob()
-    alice = Alice(bob.identity_public_key)
+    alice = Alice(trusted_bob_public_key=bob.identity_public_key)
+
+    client_hello = alice.create_client_hello()
+    server_hello = bob.respond_to_client_hello(client_hello)
+    verified = alice.process_server_hello(server_hello)
+
+    assert verified is True
+    assert alice.secure_channel_established is True
+    assert bob.secure_channel_established is True
+    assert alice._session_key is not None
+    assert alice._session_key == bob._session_key
+    assert alice.session_key_fingerprint() == bob.session_key_fingerprint()
+
+    pesan_asli = "Pesan rahasia dari Alice ke Bob!"
+    terenkripsi = alice.send_message(pesan_asli)
+    hasil_dekripsi = bob.receive_message(terenkripsi).decode("utf-8")
+    assert hasil_dekripsi == pesan_asli
+
+    balasan_bob = "Pesan diterima dengan aman, Alice!"
+    balasan_terenkripsi = bob.send_message(balasan_bob)
+    assert alice.receive_message(balasan_terenkripsi).decode("utf-8") == balasan_bob
+
+
+def test_mitm_ganti_public_key_ecdh_server_menggagalkan_handshake() -> None:
+    bob = Bob()
+    alice = Alice(trusted_bob_public_key=bob.identity_public_key)
     mallory = Mallory()
 
     client_hello = alice.create_client_hello()
-    original_server_hello = bob.create_server_hello(client_hello)
-    tampered_server_hello = mallory.replace_server_random(original_server_hello)
+    server_hello = bob.respond_to_client_hello(client_hello)
+    serangan = mallory.intercept_and_replace_server_ecdh_key(server_hello)
 
-    result = alice.process_server_hello(client_hello, tampered_server_hello)
+    assert alice.process_server_hello(serangan) is False
+    assert alice.secure_channel_established is False
+    assert alice._session_key is None
+    assert alice.last_error is not None
 
-    assert result.status is HandshakeStatus.SIGNATURE_INVALID
-    assert alice.channel_established is False
+    with pytest.raises(RuntimeError):
+        alice.send_message("Tidak boleh terkirim saat handshake gagal")
 
 
-def test_ciphertext_yang_dimodifikasi_ditolak_bob() -> None:
+def test_mitm_dengan_tanda_tangan_palsu_mallory_tetap_ditolak() -> None:
     bob = Bob()
-    alice = Alice(bob.identity_public_key)
+    alice = Alice(trusted_bob_public_key=bob.identity_public_key)
+    mallory = Mallory()
 
     client_hello = alice.create_client_hello()
-    server_hello = bob.create_server_hello(client_hello)
-    assert alice.process_server_hello(client_hello, server_hello).success
-    assert bob.complete_handshake(client_hello, server_hello).success
-
-    message = alice.send_message(b"pesan penting")
-    tampered = EncryptedMessage(
-        nonce=message.nonce,
-        ciphertext=bytes([message.ciphertext[0] ^ 1]) + message.ciphertext[1:],
-        tag=message.tag,
+    server_hello = bob.respond_to_client_hello(client_hello)
+    serangan = mallory.intercept_and_replace_server_key_with_fake_signature(
+        client_hello, server_hello
     )
+
+    assert alice.process_server_hello(serangan) is False
+    assert alice.secure_channel_established is False
+    assert alice._session_key is None
+
+
+def test_mitm_ganti_public_key_ecdh_client_menggagalkan_handshake() -> None:
+    bob = Bob()
+    alice = Alice(trusted_bob_public_key=bob.identity_public_key)
+    mallory = Mallory()
+
+    client_hello = alice.create_client_hello()
+    client_hello_palsu = mallory.intercept_and_tamper_client_hello(client_hello)
+    server_hello = bob.respond_to_client_hello(client_hello_palsu)
+
+    assert alice.process_server_hello(server_hello) is False
+    assert alice.secure_channel_established is False
+    assert alice._session_key is None
+
+
+def test_mitm_modifikasi_transcript_handshake_menggagalkan_verifikasi() -> None:
+    bob = Bob()
+    alice = Alice(trusted_bob_public_key=bob.identity_public_key)
+    mallory = Mallory()
+
+    client_hello = alice.create_client_hello()
+    server_hello = bob.respond_to_client_hello(client_hello)
+    serangan = mallory.intercept_and_tamper_transcript(server_hello)
+
+    assert alice.process_server_hello(serangan) is False
+    assert alice.secure_channel_established is False
+    assert alice._session_key is None
+
+
+def test_modifikasi_ciphertext_ditolak_aes_gcm() -> None:
+    bob = Bob()
+    alice = Alice(trusted_bob_public_key=bob.identity_public_key)
+    mallory = Mallory()
+
+    client_hello = alice.create_client_hello()
+    server_hello = bob.respond_to_client_hello(client_hello)
+    assert alice.process_server_hello(server_hello) is True
+
+    encrypted = alice.send_message("Data sensitif yang tidak boleh diubah")
+    tampered = mallory.tamper_ciphertext(encrypted)
 
     with pytest.raises(InvalidTag):
         bob.receive_message(tampered)
+
+
+def test_helper_orkestrasi_untuk_integrasi_main() -> None:
+    normal = run_normal_handshake("Tes integrasi SecureLink")
+    assert normal.handshake_succeeded is True
+    assert normal.secure_channel_established is True
+    assert normal.message_delivered is True
+    assert normal.decrypted_plaintext == "Tes integrasi SecureLink"
+    assert normal.alice_key_fingerprint == normal.bob_key_fingerprint
+
+    for mode in (
+        "replace_server_key",
+        "fake_signature",
+        "tamper_transcript",
+        "replace_client_key",
+    ):
+        mitm = run_mitm_simulation(mode)
+        assert mitm.handshake_succeeded is False
+        assert mitm.secure_channel_established is False
+        assert mitm.message_delivered is False
+
+    tamper = run_ciphertext_tampering_simulation()
+    assert tamper.handshake_succeeded is True
+    assert tamper.message_delivered is False
