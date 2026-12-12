@@ -23,6 +23,7 @@ from .handshake import (
     ClientHello,
     ServerHello,
     build_transcript,
+    validate_algorithm_suite,
 )
 
 
@@ -38,7 +39,7 @@ class Alice:
         # Public key identitas Bob sudah dipercaya sebelumnya (bukan dari jaringan mentah)
         self._trusted_bob_public_key = trusted_bob_public_key
         self.client_id = client_id
-        self.supported_algorithms = supported_algorithms
+        self.supported_algorithms = tuple(supported_algorithms)
 
         self._ecdh_private_key: EcdhPrivateKey | None = None
         self._client_hello: ClientHello | None = None
@@ -48,12 +49,16 @@ class Alice:
         self.last_transcript: bytes | None = None
         self.last_error: str | None = None
 
+    def _reset_session(self) -> None:
+        """Menonaktifkan sesi lama agar tidak pernah tertinggal saat handshake gagal."""
+        self._session_key = None
+        self.secure_channel_established = False
+
     def create_client_hello(self) -> ClientHello:
         """Membuat pasangan kunci ECDH ephemeral baru dan menyusun ClientHello."""
         ecdh_private, ecdh_public = generate_ephemeral_keypair()
         self._ecdh_private_key = ecdh_private
-        self._session_key = None
-        self.secure_channel_established = False
+        self._reset_session()
         self.last_transcript = None
         self.last_error = None
 
@@ -68,9 +73,13 @@ class Alice:
     def process_server_hello(self, server_hello: ServerHello) -> bool:
         """Memverifikasi tanda tangan Bob atas transcript lalu menurunkan session key.
 
-        Mengembalikan ``True`` jika autentikasi valid dan secure channel terbentuk.
-        Mengembalikan ``False`` jika verifikasi gagal (handshake dibatalkan).
+        Mengembalikan ``True`` jika autentikasi, suite algoritma, dan ECDH valid.
+        Mengembalikan ``False`` jika verifikasi/validasi gagal (handshake dibatalkan).
         """
+        # Selalu nonaktifkan sesi lama sejak awal memproses handshake baru
+        self._reset_session()
+        self.last_error = None
+
         if self._client_hello is None or self._ecdh_private_key is None:
             raise RuntimeError(
                 "Alice harus memanggil create_client_hello() sebelum memproses ServerHello."
@@ -79,15 +88,14 @@ class Alice:
         transcript = build_transcript(self._client_hello, server_hello)
         self.last_transcript = transcript
 
-        # Langkah kritis: verifikasi tanda tangan Ed25519 SEBELUM menghitung session key
+        # Langkah kritis 1: verifikasi tanda tangan Ed25519 SEBELUM menghitung session key
         is_valid = verify_transcript(
             self._trusted_bob_public_key,
             transcript,
             server_hello.signature,
         )
         if not is_valid:
-            self._session_key = None
-            self.secure_channel_established = False
+            self._reset_session()
             self.last_error = (
                 "Verifikasi tanda tangan Ed25519 Bob GAGAL! "
                 "Kemungkinan serangan Man-in-the-Middle (MITM) terdeteksi. "
@@ -95,10 +103,41 @@ class Alice:
             )
             return False
 
-        # Tanda tangan valid -> lanjut hitung shared secret ECDH dan turunkan session key
-        bob_ecdh_public = deserialize_ecdh_public_key(server_hello.ecdh_public_key)
-        shared_secret = derive_shared_secret(self._ecdh_private_key, bob_ecdh_public)
-        self._session_key = derive_session_key(shared_secret, transcript)
+        # Langkah kritis 2: validasi pilihan algoritma Bob (lengkap, valid, tanpa duplikat, sesuai penawaran Alice)
+        try:
+            offered = validate_algorithm_suite(
+                self._client_hello.supported_algorithms,
+                label="supported_algorithms Alice",
+            )
+            selected = validate_algorithm_suite(
+                server_hello.selected_algorithms,
+                label="selected_algorithms Bob",
+            )
+            if not set(selected).issubset(set(offered)) or not set(selected).issubset(
+                set(self.supported_algorithms)
+            ):
+                raise ValueError(
+                    "Algoritma yang dipilih Bob tidak sesuai dengan penawaran Alice."
+                )
+        except ValueError as exc:
+            self._reset_session()
+            self.last_error = f"Validasi algoritma ServerHello gagal: {exc}"
+            return False
+
+        # Langkah kritis 3: hitung shared secret ECDH dan turunkan session key secara terkontrol
+        try:
+            bob_ecdh_public = deserialize_ecdh_public_key(server_hello.ecdh_public_key)
+            shared_secret = derive_shared_secret(
+                self._ecdh_private_key, bob_ecdh_public
+            )
+            session_key = derive_session_key(shared_secret, transcript)
+        except (TypeError, ValueError) as exc:
+            self._reset_session()
+            self.last_error = f"Pertukaran kunci ECDH gagal: {exc}"
+            raise
+
+        # Aktifkan sesi hanya setelah seluruh tahap berhasil
+        self._session_key = session_key
         self.secure_channel_established = True
         self.last_error = None
         return True

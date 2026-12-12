@@ -22,6 +22,7 @@ DEFAULT_ALGORITHMS: tuple[str, ...] = (
     "HKDF-SHA256",
     "AES-256-GCM",
 )
+ALLOWED_ALGORITHMS: frozenset[str] = frozenset(DEFAULT_ALGORITHMS)
 
 
 @dataclass(frozen=True)
@@ -71,9 +72,50 @@ class SimulationResult:
     steps: list[SimulationStep] = field(default_factory=list)
 
 
+def validate_algorithm_suite(
+    algorithms: tuple[str, ...] | list[str],
+    *,
+    label: str = "daftar algoritma",
+) -> tuple[str, ...]:
+    """Memvalidasi suite algoritma: wajib lengkap, sesuai whitelist, dan tanpa duplikat."""
+    if not isinstance(algorithms, (tuple, list)):
+        raise ValueError(f"{label} harus berupa tuple atau list string.")
+
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for algo in algorithms:
+        if not isinstance(algo, str) or not algo:
+            raise ValueError(f"{label} mengandung identifier tidak valid: {algo!r}")
+        if algo in seen:
+            raise ValueError(f"{label} mengandung algoritma duplikat: {algo!r}")
+        if algo not in ALLOWED_ALGORITHMS:
+            raise ValueError(f"{label} mengandung algoritma tidak dikenal: {algo!r}")
+        seen.add(algo)
+        normalized.append(algo)
+
+    missing = [algo for algo in DEFAULT_ALGORITHMS if algo not in seen]
+    if missing:
+        raise ValueError(
+            f"{label} tidak lengkap; wajib mendukung seluruh suite "
+            f"{', '.join(DEFAULT_ALGORITHMS)} (kurang: {', '.join(missing)})."
+        )
+
+    return tuple(normalized)
+
+
 def _encode_field(data: bytes) -> bytes:
     """Memberi prefix panjang 4 byte (big-endian) agar serialisasi bebas ambiguitas."""
     return struct.pack("!I", len(data)) + data
+
+
+def _encode_string_list(items: tuple[str, ...]) -> bytes:
+    """Meng-encode daftar string dengan jumlah item dan length-prefix tiap item.
+
+    Menghilangkan ambiguitas delimiter koma sehingga ("X25519,Ed25519",) dan
+    ("X25519", "Ed25519") selalu menghasilkan rangkaian byte yang berbeda.
+    """
+    encoded_items = b"".join(_encode_field(item.encode("utf-8")) for item in items)
+    return struct.pack("!I", len(items)) + encoded_items
 
 
 def build_transcript(client_hello: ClientHello, server_hello: ServerHello) -> bytes:
@@ -83,18 +125,15 @@ def build_transcript(client_hello: ClientHello, server_hello: ServerHello) -> by
     dihitung atas transcript ini. Perubahan 1 byte saja pada identitas, random,
     algoritma, atau public key ECDH akan menghasilkan transcript berbeda.
     """
-    client_algos = ",".join(client_hello.supported_algorithms).encode("utf-8")
-    server_algos = ",".join(server_hello.selected_algorithms).encode("utf-8")
-
     parts = [
         PROTOCOL_VERSION,
         client_hello.client_id.encode("utf-8"),
         client_hello.client_random,
-        client_algos,
+        _encode_string_list(client_hello.supported_algorithms),
         client_hello.ecdh_public_key,
         server_hello.server_id.encode("utf-8"),
         server_hello.server_random,
-        server_algos,
+        _encode_string_list(server_hello.selected_algorithms),
         server_hello.ecdh_public_key,
     ]
     return b"".join(_encode_field(part) for part in parts)
@@ -332,7 +371,10 @@ def run_mitm_simulation(attack_mode: str = "replace_server_key") -> SimulationRe
 
     verified = alice.process_server_hello(server_hello_for_alice)
     if not verified:
-        reason = alice.last_error or "Verifikasi tanda tangan Bob gagal; handshake dibatalkan."
+        reason = (
+            alice.last_error
+            or "Verifikasi tanda tangan Bob gagal; handshake dibatalkan."
+        )
         steps.append(
             SimulationStep(
                 stage="Deteksi MITM & Pembatalan",

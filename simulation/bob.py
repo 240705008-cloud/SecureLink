@@ -25,6 +25,7 @@ from .handshake import (
     ClientHello,
     ServerHello,
     build_transcript,
+    validate_algorithm_suite,
 )
 
 
@@ -37,7 +38,7 @@ class Bob:
         supported_algorithms: tuple[str, ...] = DEFAULT_ALGORITHMS,
     ) -> None:
         self.server_id = server_id
-        self.supported_algorithms = supported_algorithms
+        self.supported_algorithms = tuple(supported_algorithms)
 
         identity_private, identity_public = generate_identity_keypair()
         self._identity_private_key: IdentityPrivateKey = identity_private
@@ -56,38 +57,61 @@ class Bob:
         """Fingerprint SHA-256 public key identitas Bob untuk tampilan log."""
         return fingerprint(serialize_identity_public_key(self._identity_public_key))
 
+    def _reset_session(self) -> None:
+        """Menonaktifkan sesi lama agar tidak pernah tertinggal saat handshake gagal."""
+        self._session_key = None
+        self.secure_channel_established = False
+        self.last_transcript = None
+
     def respond_to_client_hello(self, client_hello: ClientHello) -> ServerHello:
         """Memproses ClientHello, menandatangani transcript, dan membentuk session key."""
+        # Selalu nonaktifkan sesi lama sejak awal memproses handshake baru
+        self._reset_session()
+
+        # Validasi ketat suite algoritma Bob dan penawaran ClientHello (lengkap, dikenal, tanpa duplikat)
+        bob_suite = validate_algorithm_suite(
+            self.supported_algorithms,
+            label="supported_algorithms Bob",
+        )
+        client_suite = validate_algorithm_suite(
+            client_hello.supported_algorithms,
+            label="supported_algorithms ClientHello",
+        )
         selected_algorithms = tuple(
-            algo
-            for algo in self.supported_algorithms
-            if algo in client_hello.supported_algorithms
-        )
-        if not selected_algorithms:
-            raise ValueError("Tidak ada parameter algoritma yang cocok antara Alice dan Bob.")
-
-        ecdh_private, ecdh_public = generate_ephemeral_keypair()
-        unsigned_server_hello = ServerHello(
-            server_id=self.server_id,
-            server_random=os.urandom(32),
-            selected_algorithms=selected_algorithms,
-            ecdh_public_key=serialize_ecdh_public_key(ecdh_public),
-            signature=b"",
+            algo for algo in bob_suite if algo in client_suite
         )
 
-        transcript = build_transcript(client_hello, unsigned_server_hello)
-        signature = sign_transcript(self._identity_private_key, transcript)
-        signed_server_hello = ServerHello(
-            server_id=unsigned_server_hello.server_id,
-            server_random=unsigned_server_hello.server_random,
-            selected_algorithms=unsigned_server_hello.selected_algorithms,
-            ecdh_public_key=unsigned_server_hello.ecdh_public_key,
-            signature=signature,
-        )
+        # Validasi public key ECDH client terlebih dahulu sebelum membangun ServerHello
+        try:
+            alice_ecdh_public = deserialize_ecdh_public_key(client_hello.ecdh_public_key)
+            ecdh_private, ecdh_public = generate_ephemeral_keypair()
 
-        alice_ecdh_public = deserialize_ecdh_public_key(client_hello.ecdh_public_key)
-        shared_secret = derive_shared_secret(ecdh_private, alice_ecdh_public)
-        self._session_key = derive_session_key(shared_secret, transcript)
+            unsigned_server_hello = ServerHello(
+                server_id=self.server_id,
+                server_random=os.urandom(32),
+                selected_algorithms=selected_algorithms,
+                ecdh_public_key=serialize_ecdh_public_key(ecdh_public),
+                signature=b"",
+            )
+
+            transcript = build_transcript(client_hello, unsigned_server_hello)
+            signature = sign_transcript(self._identity_private_key, transcript)
+            signed_server_hello = ServerHello(
+                server_id=unsigned_server_hello.server_id,
+                server_random=unsigned_server_hello.server_random,
+                selected_algorithms=unsigned_server_hello.selected_algorithms,
+                ecdh_public_key=unsigned_server_hello.ecdh_public_key,
+                signature=signature,
+            )
+
+            shared_secret = derive_shared_secret(ecdh_private, alice_ecdh_public)
+            session_key = derive_session_key(shared_secret, transcript)
+        except Exception:
+            self._reset_session()
+            raise
+
+        # Aktifkan sesi hanya setelah seluruh proses berhasil
+        self._session_key = session_key
         self.last_transcript = transcript
         self.secure_channel_established = True
 

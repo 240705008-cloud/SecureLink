@@ -247,8 +247,6 @@ def test_hasil_simulasi_dan_output_tidak_memuat_material_key_mentah(monkeypatch,
 # lulus. Implementasi simulation/ tetap diserahkan ke pemiliknya (Anggota 2).
 # Jika diperbaiki, XPASS mengingatkan tim untuk melepas tanda xfail setelah review.
 
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="KDI-CRYPTO-01: kegagalan ECDH belum membersihkan state sesi lama")
 @pytest.mark.parametrize("party", ["Alice", "Bob"])
 def test_regresi_state_sesi_harus_nonaktif_setelah_ecdh_gagal(connected_pair, party) -> None:
     alice, bob = connected_pair
@@ -276,7 +274,6 @@ def test_regresi_state_sesi_harus_nonaktif_setelah_ecdh_gagal(connected_pair, pa
         peer.send_message(b"sesi lama tidak boleh tetap aktif")
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="KDI-CRYPTO-02: suite algoritma parsial masih diterima")
 def test_regresi_negosiasi_harus_memastikan_seluruh_algoritma_wajib() -> None:
     bob = Bob()
     alice = Alice(bob.identity_public_key, supported_algorithms=("X25519",))
@@ -289,7 +286,6 @@ def test_regresi_negosiasi_harus_memastikan_seluruh_algoritma_wajib() -> None:
     assert accepted is False
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="KDI-CRYPTO-03: encoding daftar algoritma ambigu untuk nama berkoma")
 def test_regresi_transcript_harus_membedakan_batas_item_algoritma() -> None:
     bob = Bob()
     alice = Alice(bob.identity_public_key)
